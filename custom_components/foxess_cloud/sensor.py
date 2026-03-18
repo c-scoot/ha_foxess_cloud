@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+import re
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -26,11 +28,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import normalize_key, prettify_key
 from .const import DOMAIN
 from .coordinator import FoxESSDataUpdateCoordinator
+
+_PV_STRING_POWER_KEY_PATTERN = re.compile(r"^pv_(\d+)_power$")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -436,7 +441,7 @@ async def async_setup_entry(
     runtime_data = hass.data[DOMAIN][entry.entry_id]
     coordinators: dict[str, FoxESSDataUpdateCoordinator] = runtime_data["coordinators"]
 
-    entities: list[FoxESSOpenAPISensor] = []
+    entities: list[SensorEntity] = []
     for coordinator in coordinators.values():
         entities.extend(_build_entities_for_coordinator(coordinator))
 
@@ -445,8 +450,8 @@ async def async_setup_entry(
 
 def _build_entities_for_coordinator(
     coordinator: FoxESSDataUpdateCoordinator,
-) -> list["FoxESSOpenAPISensor"]:
-    entities: list[FoxESSOpenAPISensor] = []
+) -> list[SensorEntity]:
+    entities: list[SensorEntity] = []
 
     for description in KNOWN_REALTIME_DESCRIPTIONS.values():
         entities.append(FoxESSOpenAPISensor(coordinator, description))
@@ -471,6 +476,11 @@ def _build_entities_for_coordinator(
             )
         )
         seen_dynamic_keys.add(normalized_key)
+
+    for raw_key, value in coordinator.data.realtime.items():
+        normalized_key = normalize_key(raw_key)
+        if _PV_STRING_POWER_KEY_PATTERN.match(normalized_key) and value.get("unit") == "kW":
+            entities.append(FoxESSPVStringEnergySensor(coordinator, raw_key))
 
     return entities
 
@@ -532,6 +542,109 @@ class FoxESSOpenAPISensor(CoordinatorEntity[FoxESSDataUpdateCoordinator], Sensor
         return attributes or None
 
 
+class FoxESSPVStringEnergySensor(
+    CoordinatorEntity[FoxESSDataUpdateCoordinator], RestoreEntity, SensorEntity
+):
+    """Derived cumulative energy for an individual PV string."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_icon = "mdi:solar-power-variant"
+    _attr_suggested_display_precision = 3
+
+    def __init__(
+        self,
+        coordinator: FoxESSDataUpdateCoordinator,
+        source_key: str,
+    ) -> None:
+        """Initialize the derived PV string energy sensor."""
+        super().__init__(coordinator)
+        self._source_key = source_key
+        self._source_normalized_key = normalize_key(source_key)
+        self._attr_unique_id = (
+            f"{coordinator.device_sn}_{self._source_normalized_key.removesuffix('_power')}_generated_energy"
+        )
+        self._attr_device_info = build_device_info(coordinator)
+        self._attr_name = _build_pv_string_energy_name(source_key)
+        self._native_value: float = 0.0
+        self._last_power_kw: float | None = None
+        self._last_sample_at: datetime | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the previous total, then resume integrating from now."""
+        await super().async_added_to_hass()
+
+        if (last_state := await self.async_get_last_state()) is not None:
+            try:
+                self._native_value = float(last_state.state)
+            except (TypeError, ValueError):
+                self._native_value = 0.0
+
+        self._reset_integration_window()
+
+    @property
+    def available(self) -> bool:
+        """Return entity availability."""
+        return super().available
+
+    @property
+    def native_value(self) -> float:
+        """Return the cumulative generated energy."""
+        return round(self._native_value, 3)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose the source realtime metric for traceability."""
+        return {
+            "source_power_key": self._source_normalized_key,
+        }
+
+    def _handle_coordinator_update(self) -> None:
+        """Update the cumulative total from the latest power sample."""
+        current_power_kw = self._get_current_power_kw()
+        current_sample_at = self.coordinator.data.requested_at
+
+        if (
+            current_power_kw is not None
+            and self._last_power_kw is not None
+            and self._last_sample_at is not None
+        ):
+            elapsed_hours = (
+                current_sample_at - self._last_sample_at
+            ).total_seconds() / 3600
+            if elapsed_hours > 0:
+                average_power_kw = (self._last_power_kw + current_power_kw) / 2
+                if average_power_kw >= 0:
+                    self._native_value += average_power_kw * elapsed_hours
+
+        self._last_power_kw = current_power_kw
+        self._last_sample_at = current_sample_at if current_power_kw is not None else None
+        super()._handle_coordinator_update()
+
+    def _get_current_power_kw(self) -> float | None:
+        """Return the current PV string power sample."""
+        item = self.coordinator.data.realtime.get(self._source_key)
+        value = item.get("value") if item is not None else None
+        if value is None:
+            return None
+
+        try:
+            power_kw = float(value)
+        except (TypeError, ValueError):
+            return None
+
+        return power_kw if power_kw >= 0 else 0.0
+
+    def _reset_integration_window(self) -> None:
+        """Start a new integration window from the current coordinator sample."""
+        self._last_power_kw = self._get_current_power_kw()
+        self._last_sample_at = (
+            self.coordinator.data.requested_at if self._last_power_kw is not None else None
+        )
+
+
 def build_device_info(coordinator: FoxESSDataUpdateCoordinator) -> DeviceInfo:
     """Build a Home Assistant device record."""
     detail = coordinator.data.detail
@@ -555,6 +668,14 @@ def build_device_info(coordinator: FoxESSDataUpdateCoordinator) -> DeviceInfo:
         serial_number=serial,
         sw_version=" / ".join(sw_parts) if sw_parts else None,
     )
+
+
+def _build_pv_string_energy_name(source_key: str) -> str:
+    """Return a friendly name for a derived PV string energy sensor."""
+    source_name = prettify_key(source_key)
+    if source_name.endswith(" Power"):
+        source_name = source_name.removesuffix(" Power")
+    return f"{source_name} Generated Energy"
 
 
 def build_dynamic_realtime_description(
