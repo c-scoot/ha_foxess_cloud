@@ -40,6 +40,7 @@ FoxESS does not publish a per-variable cadence table in the Open API docs, but t
 FoxESS exposes a few families of values that look similar but mean different things:
 
 - `*_power` realtime sensors are instantaneous power values from the realtime endpoint, for example `Feed-in Power`, `Grid Consumption Power`, `Load Power`, and per-string PV power.
+- Per-string `PV X Generated Energy` sensors are derived locally by integrating each `PV X Power` reading over time. They are intended for Home Assistant statistics and Energy dashboard use when you want to track strings individually.
 - `daily_*` sensors come from the report endpoint and represent the current day's energy totals in the plant's timezone. These are the sensors intended for Home Assistant statistics and the Energy dashboard.
 - Realtime `kWh` counters such as `Total Feed-in`, `Total Grid Consumption`, `Total Load Consumption`, `Total Battery Charged`, and `Total Battery Discharged` are cumulative counters from the realtime variable table, not daily totals.
 - `feedin2` and `gridConsumption2` are the cumulative import/export counters for a secondary meter. They are not duplicates of the main grid counters, even though the names are similar.
@@ -83,6 +84,8 @@ Recommended entity mapping:
 - Battery discharged: `sensor.<device>_daily_battery_discharged`
 
 If your inverter/account does not expose `daily_pv_energy_total`, use `daily_generation` as the solar production fallback.
+
+For individual PV strings, use the new derived entities such as `sensor.<device>_pv_1_generated_energy` and `sensor.<device>_pv_2_generated_energy` as separate solar sources.
 
 `daily_pv_energy_total` is preferred for solar production because FoxESS added `PVEnergyTotal` specifically as PV generation data in the report API. `generation` appears to be the broader inverter generation/yield metric. That part is an inference from the official changelog and endpoint naming rather than an explicit FoxESS note.
 
